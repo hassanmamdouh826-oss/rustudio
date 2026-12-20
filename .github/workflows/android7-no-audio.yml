@@ -1,0 +1,66 @@
+name: Android 7 arm32 (no audio)
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  build:
+    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Patch SDK 28 to 23 and cpal AAudio to null host
+        run: |
+          set -e
+          sed -i 's/minSdkVersion="28"/minSdkVersion="23"/' tools/android/AndroidManifest.xml
+          sed -i 's/^API_LEVEL=28$/API_LEVEL=23/' tools/android/build-apk.sh
+          grep -q 'minSdkVersion="23"' tools/android/AndroidManifest.xml
+          grep -q '^API_LEVEL=23$' tools/android/build-apk.sh
+          curl -sSL https://crates.io/api/v1/crates/cpal/0.18.2/download -o /tmp/c.tgz
+          mkdir -p vendor/cpal && tar xzf /tmp/c.tgz -C vendor/cpal --strip-components=1
+          cd vendor/cpal
+          sed -i '/^#\[cfg(target_os = "android")\]$/d;/^pub(crate) mod aaudio;$/d' src/host/mod.rs
+          perl -0pi -e 's/\n    target_os = "android",\n    all\(/\n    all(/' src/host/mod.rs
+          sed -i 's/host::aaudio::Host as AAudioHost/host::null::Host as NullHost/;s/AAudio => AAudioHost/Null => NullHost/;s/AAudioHost::new()/NullHost::new()/' src/platform/mod.rs
+          sed -i '/dependencies.ndk\]/,/^default-features/ s/"audio",//;s/"api-level-26",/"api-level-23",/' Cargo.toml
+          ! grep -rq 'host::aaudio' src
+          grep -q 'pub(crate) mod null;' src/host/mod.rs
+          grep -q 'Null => NullHost' src/platform/mod.rs
+          grep -q 'api-level-23' Cargo.toml
+          cd ../..
+          sed -i '/^\[patch.crates-io\]/a cpal = { path = "vendor/cpal" }' Cargo.toml
+          grep -A4 '^\[patch.crates-io\]' Cargo.toml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: NDK and SDK
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+      - name: Build
+        run: |
+          chmod +x tools/android/build-apk.sh
+          tools/android/build-apk.sh --arm32 --unlocked
+      - name: Verify
+        run: |
+          set -e
+          APK=$(ls target/android/rustudio-*-armeabi-v7a.apk | head -1)
+          ls -l "$APK"
+          unzip -o -q "$APK" 'lib/*' -d /tmp/apkx
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          NDK="${ANDROID_NDK_HOME:-$(ls -1d "$SDK"/ndk/* | tail -1)}"
+          RE="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$RE" -d /tmp/apkx/lib/armeabi-v7a/librustudio_android.so | grep NEEDED
+          ! "$RE" -d /tmp/apkx/lib/armeabi-v7a/librustudio_android.so | grep -q libaaudio
+          "$(ls -1d "$SDK"/build-tools/* | tail -1)"/aapt2 dump badging "$APK" | grep -E 'package:|sdkVersion|native-code'
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK=$(ls target/android/rustudio-*-armeabi-v7a.apk | head -1)
+          gh release create "a7-$GITHUB_RUN_ID" "$APK" --title "Android 6/7 armeabi-v7a (no audio)" --notes "minSdk 23, NDK API 23, 32-bit ARM, cpal null Android host so no libaaudio. Sound off. GPL-3.0."
